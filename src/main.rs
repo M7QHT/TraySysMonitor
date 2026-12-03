@@ -9,16 +9,16 @@ use std::ptr::{null, null_mut};
 
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_ALREADY_EXISTS, FILETIME, GetLastError, HWND, LPARAM, LRESULT, POINT, RECT,
-    WPARAM,
+    SIZE, WPARAM,
 };
 use windows_sys::Win32::Graphics::Gdi::{
-    BeginPaint, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateFontW, CreatePen, CreateRoundRectRgn,
-    CreateSolidBrush, DEFAULT_CHARSET, DEFAULT_PITCH, DeleteObject, DrawTextW, EndPaint,
-    EnumDisplayMonitors, FF_DONTCARE, FW_BOLD, FW_NORMAL, FillRect, GetMonitorInfoW, HBRUSH, HDC,
-    HFONT, HMONITOR, InvalidateRect, MONITORINFO, MONITOR_DEFAULTTONEAREST, MonitorFromWindow,
-    OUT_DEFAULT_PRECIS,
-    PAINTSTRUCT, PS_SOLID, RoundRect, SelectObject, SetBkMode, SetTextColor, SetWindowRgn,
-    TRANSPARENT, DT_LEFT, DT_SINGLELINE, DT_VCENTER,
+    AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, BeginPaint,
+    CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateCompatibleDC, CreateDIBSection, CreateFontW,
+    CreateSolidBrush, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DT_LEFT, DT_SINGLELINE,
+    DT_VCENTER, DeleteDC, DeleteObject, DrawTextW, EndPaint, EnumDisplayMonitors, FF_DONTCARE,
+    FW_BOLD, FW_NORMAL, FillRect, GdiFlush, GetDC, GetMonitorInfoW, HBITMAP, HBRUSH, HDC, HFONT,
+    HMONITOR, MONITORINFO, MONITOR_DEFAULTTONEAREST, MonitorFromWindow, OUT_DEFAULT_PRECIS,
+    PAINTSTRUCT, ReleaseDC, ScreenToClient, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetProcAddress, LoadLibraryW};
 use windows_sys::Win32::System::Registry::{
@@ -27,25 +27,24 @@ use windows_sys::Win32::System::Registry::{
 };
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows_sys::Win32::System::Threading::{CreateMutexW, GetSystemTimes};
-use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MENUPOPUPEND, FindWindowExW,
-    FindWindowW, GW_HWNDPREV, GetCursorPos, GetDesktopWindow, GetForegroundWindow, GetMessageW,
-    GetShellWindow, GetWindow, GetWindowRect, HWND_TOPMOST, IDC_SIZEALL, IsWindowVisible,
-    LoadCursorW, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, PostMessageW,
-    PostQuitMessage, RegisterClassW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE,
-    SW_SHOWNOACTIVATE, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, TPM_BOTTOMALIGN,
-    TPM_LEFTALIGN, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WINEVENT_OUTOFCONTEXT,
-    WM_CAPTURECHANGED, WM_COMMAND, WM_DESTROY, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_NULL, WM_PAINT, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    DispatchMessageW, FindWindowExW, FindWindowW, GW_HWNDPREV, GWL_EXSTYLE, GetClientRect,
+    GetCursorPos, GetMessageW, GetWindow, GetWindowLongW, GetWindowRect, HWND_TOP, IDC_SIZEALL,
+    IsWindow, IsWindowVisible, LoadCursorW, MA_NOACTIVATE, MF_CHECKED, MF_POPUP, MF_SEPARATOR,
+    MF_STRING, MF_UNCHECKED, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
+    RegisterWindowMessageW, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetForegroundWindow, SetTimer,
+    SetWindowPos, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, TrackPopupMenu,
+    TranslateMessage, ULW_ALPHA, UpdateLayeredWindow, WM_CAPTURECHANGED, WM_COMMAND, WM_DESTROY,
+    WM_DISPLAYCHANGE, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
+    WM_NULL, WM_PAINT, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_CHILD, WS_CLIPSIBLINGS,
+    WS_EX_LAYERED, WS_EX_LAYOUTRTL, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
 const BAR_HEIGHT: i32 = 30;
 const METRIC_WIDTH: i32 = 74;
 const TIMER_ID: usize = 1;
-const TIMER_MS: u32 = 1500;
+const TIMER_MS: u32 = 1000;
 
 const CMD_CPU: usize = 1001;
 const CMD_RAM: usize = 1002;
@@ -332,6 +331,9 @@ struct BarWindow {
     hwnd: HWND,
     monitor_index: usize,
     taskbar_hwnd: HWND,
+    last_x: i32,
+    last_y: i32,
+    last_w: i32,
 }
 
 struct AppState {
@@ -342,6 +344,9 @@ struct AppState {
     gpu_pct: i32,
     bars: Vec<BarWindow>,
     monitors: Vec<MonitorTarget>,
+    ctrl_hwnd: HWND,
+    taskbar_created_msg: u32,
+    menu_monitor_index: usize,
     label_font: HFONT,
     value_font: HFONT,
     dragging: bool,
@@ -466,71 +471,6 @@ fn default_offset_for_taskbar(mon: &MonitorTarget) -> i32 {
     }
 }
 
-fn is_monitor_fullscreen(mon: &MonitorTarget, bars: &[BarWindow]) -> bool {
-    unsafe {
-        let fg = GetForegroundWindow();
-        if fg.is_null() || fg == GetDesktopWindow() || fg == GetShellWindow() {
-            return false;
-        }
-        if fg == mon.taskbar_hwnd || bars.iter().any(|b| b.hwnd == fg) {
-            return false;
-        }
-        let fg_mon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
-        if fg_mon != mon.hmonitor {
-            return false;
-        }
-        let mut r: RECT = zeroed();
-        if GetWindowRect(fg, &mut r) == 0 {
-            return false;
-        }
-        r.left <= mon.mon_rect.left
-            && r.top <= mon.mon_rect.top
-            && r.right >= mon.mon_rect.right
-            && r.bottom >= mon.mon_rect.bottom
-    }
-}
-
-fn is_popup_menu_open() -> bool {
-    unsafe {
-        let cls = to_wide("#32768");
-        let h = FindWindowW(cls.as_ptr(), null());
-        !h.is_null() && IsWindowVisible(h) != 0
-    }
-}
-
-fn is_taskbar_above(bar_hwnd: HWND, taskbar_hwnd: HWND) -> bool {
-    unsafe {
-        let mut cur = GetWindow(bar_hwnd, GW_HWNDPREV);
-        let mut steps = 0;
-        while !cur.is_null() && steps < 32 {
-            if cur == taskbar_hwnd {
-                return true;
-            }
-            cur = GetWindow(cur, GW_HWNDPREV);
-            steps += 1;
-        }
-        false
-    }
-}
-
-unsafe extern "system" fn win_event_proc(
-    _hook: HWINEVENTHOOK,
-    _event: u32,
-    _hwnd: HWND,
-    _id_object: i32,
-    _id_child: i32,
-    _event_thread: u32,
-    _event_time: u32,
-) {
-    APP.with(|cell| {
-        if let Ok(mut borrow) = cell.try_borrow_mut() {
-            if let Some(state) = borrow.as_mut() {
-                sync_bars_and_layout(state);
-            }
-        }
-    });
-}
-
 fn is_startup_enabled() -> bool {
     unsafe {
         let subkey = to_wide(r"Software\Microsoft\Windows\CurrentVersion\Run");
@@ -575,6 +515,33 @@ fn toggle_startup() {
     }
 }
 
+fn compute_client_pos(mon: &MonitorTarget, settings: &Settings, w: i32) -> (i32, i32) {
+    let (auto_dock, saved_offset) = settings.get_pos(mon.index);
+    let offset = if auto_dock {
+        default_offset_for_taskbar(mon)
+    } else {
+        saved_offset
+    };
+
+    let min_x = mon.tb_rect.left + 8;
+    let max_x = (mon.tb_rect.right - w - 8).max(min_x);
+    let x_screen = (mon.tb_rect.right - w - offset).clamp(min_x, max_x);
+
+    unsafe {
+        let mut tb_client: RECT = zeroed();
+        GetClientRect(mon.taskbar_hwnd, &mut tb_client);
+        let tb_h = (tb_client.bottom - tb_client.top).max(BAR_HEIGHT);
+        let client_y = (tb_h - BAR_HEIGHT) / 2;
+        let is_rtl = (GetWindowLongW(mon.taskbar_hwnd, GWL_EXSTYLE) & WS_EX_LAYOUTRTL as i32) != 0;
+        let mut pt = POINT {
+            x: if is_rtl { x_screen + w } else { x_screen },
+            y: mon.tb_rect.top,
+        };
+        ScreenToClient(mon.taskbar_hwnd, &mut pt);
+        (pt.x, client_y)
+    }
+}
+
 fn sync_bars_and_layout(state: &mut AppState) {
     state.monitors = discover_monitors();
     let w = bar_width(&state.settings);
@@ -588,45 +555,56 @@ fn sync_bars_and_layout(state: &mut AppState) {
         .map(|m| m.index)
         .collect();
 
-    // Remove bars that are no longer desired
+    // Remove bars that are no longer desired, invalid, or whose taskbar HWND changed (e.g. Explorer restart)
     state.bars.retain(|b| {
-        if desired_indices.contains(&b.monitor_index) {
+        let valid_target = desired_indices.contains(&b.monitor_index)
+            && state
+                .monitors
+                .iter()
+                .find(|m| m.index == b.monitor_index)
+                .map(|m| m.taskbar_hwnd == b.taskbar_hwnd)
+                .unwrap_or(false);
+        let windows_alive = unsafe { IsWindow(b.hwnd) != 0 && IsWindow(b.taskbar_hwnd) != 0 };
+        if valid_target && windows_alive {
             true
         } else {
             unsafe {
-                DestroyWindow(b.hwnd);
+                if IsWindow(b.hwnd) != 0 {
+                    DestroyWindow(b.hwnd);
+                }
             }
             false
         }
     });
 
-    // Create missing bars
+    // Create missing bars natively as WS_CHILD | WS_EX_LAYERED inside the taskbar
     let cls_name = to_wide("TraySysMonitorBarClass");
     for &idx in &desired_indices {
         if !state.bars.iter().any(|b| b.monitor_index == idx) {
             if let Some(mon) = state.monitors.iter().find(|m| m.index == idx) {
                 unsafe {
                     let hwnd = CreateWindowExW(
-                        WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                        WS_EX_LAYERED | WS_EX_NOACTIVATE,
                         cls_name.as_ptr(),
                         null(),
-                        WS_POPUP,
+                        WS_CHILD | WS_CLIPSIBLINGS,
                         0,
                         0,
                         w,
                         BAR_HEIGHT,
-                        null_mut(),
+                        mon.taskbar_hwnd,
                         null_mut(),
                         null_mut(),
                         null(),
                     );
                     if !hwnd.is_null() {
-                        let rgn = CreateRoundRectRgn(0, 0, w + 1, BAR_HEIGHT + 1, 14, 14);
-                        SetWindowRgn(hwnd, rgn, 1);
                         state.bars.push(BarWindow {
                             hwnd,
                             monitor_index: idx,
                             taskbar_hwnd: mon.taskbar_hwnd,
+                            last_x: i32::MIN,
+                            last_y: i32::MIN,
+                            last_w: 0,
                         });
                     }
                 }
@@ -634,73 +612,40 @@ fn sync_bars_and_layout(state: &mut AppState) {
         }
     }
 
-    let menu_open = is_popup_menu_open();
-
-    // Position & visibility for each bar
-    for bar in &state.bars {
+    // Render layered surface and maintain top sibling Z-order inside each parent taskbar
+    for bar in &mut state.bars {
         if let Some(mon) = state.monitors.iter().find(|m| m.index == bar.monitor_index) {
-            if is_monitor_fullscreen(mon, &state.bars) {
-                unsafe {
-                    if IsWindowVisible(bar.hwnd) != 0 {
-                        ShowWindow(bar.hwnd, SW_HIDE);
-                    }
-                }
-                continue;
-            }
+            let (client_x, client_y) = compute_client_pos(mon, &state.settings, w);
 
-            let (auto_dock, saved_offset) = state.settings.get_pos(bar.monitor_index);
-            let offset = if auto_dock {
-                default_offset_for_taskbar(mon)
-            } else {
-                saved_offset
-            };
-
-            let mut x = mon.tb_rect.right - w - offset;
-            let min_x = mon.tb_rect.left + 8;
-            let max_x = mon.tb_rect.right - w - 8;
-            if x < min_x {
-                x = min_x;
-            }
-            if x > max_x {
-                x = max_x;
-            }
-            let y = mon.tb_rect.top + ((mon.tb_rect.bottom - mon.tb_rect.top) - BAR_HEIGHT) / 2;
+            render_layered_bar(
+                bar.hwnd,
+                w,
+                BAR_HEIGHT,
+                &state.settings,
+                state.cpu_pct,
+                state.ram_pct,
+                state.gpu_pct,
+                state.label_font,
+                state.value_font,
+            );
 
             unsafe {
-                let mut cur: RECT = zeroed();
-                GetWindowRect(bar.hwnd, &mut cur);
-                let cur_w = cur.right - cur.left;
-                if cur_w != w {
-                    let rgn = CreateRoundRectRgn(0, 0, w + 1, BAR_HEIGHT + 1, 14, 14);
-                    SetWindowRgn(bar.hwnd, rgn, 1);
-                }
-                if cur.left != x || cur.top != y || cur_w != w {
+                let covered = !GetWindow(bar.hwnd, GW_HWNDPREV).is_null();
+                let hidden = IsWindowVisible(bar.hwnd) == 0;
+                if covered || hidden || bar.last_x != client_x || bar.last_y != client_y || bar.last_w != w {
                     SetWindowPos(
                         bar.hwnd,
-                        null_mut(),
-                        x,
-                        y,
+                        HWND_TOP,
+                        client_x,
+                        client_y,
                         w,
                         BAR_HEIGHT,
-                        SWP_NOZORDER | SWP_NOACTIVATE,
+                        SWP_NOACTIVATE | SWP_SHOWWINDOW,
                     );
+                    bar.last_x = client_x;
+                    bar.last_y = client_y;
+                    bar.last_w = w;
                 }
-                let was_hidden = IsWindowVisible(bar.hwnd) == 0;
-                if was_hidden {
-                    ShowWindow(bar.hwnd, SW_SHOWNOACTIVATE);
-                }
-                if !menu_open && (was_hidden || is_taskbar_above(bar.hwnd, mon.taskbar_hwnd)) {
-                    SetWindowPos(
-                        bar.hwnd,
-                        HWND_TOPMOST,
-                        0,
-                        0,
-                        0,
-                        0,
-                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                    );
-                }
-                InvalidateRect(bar.hwnd, null(), 0);
             }
         }
     }
@@ -717,72 +662,176 @@ fn level_color(pct: i32) -> u32 {
     }
 }
 
-fn paint_bar(hwnd: HWND) {
+#[allow(clippy::too_many_arguments)]
+fn render_layered_bar(
+    hwnd: HWND,
+    w: i32,
+    h: i32,
+    settings: &Settings,
+    cpu_pct: i32,
+    ram_pct: i32,
+    gpu_pct: i32,
+    label_font: HFONT,
+    value_font: HFONT,
+) {
+    if w <= 0 || h <= 0 {
+        return;
+    }
     unsafe {
-        let mut ps: PAINTSTRUCT = zeroed();
-        let hdc = BeginPaint(hwnd, &mut ps);
-        let mut rect: RECT = zeroed();
-        windows_sys::Win32::UI::WindowsAndMessaging::GetClientRect(hwnd, &mut rect);
+        let screen_dc = GetDC(null_mut());
+        if screen_dc.is_null() {
+            return;
+        }
+        let mem_dc = CreateCompatibleDC(screen_dc);
+        if mem_dc.is_null() {
+            ReleaseDC(null_mut(), screen_dc);
+            return;
+        }
 
+        let mut bi: BITMAPINFO = zeroed();
+        bi.bmiHeader = BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: w,
+            biHeight: -h,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB,
+            biSizeImage: 0,
+            biXPelsPerMeter: 0,
+            biYPelsPerMeter: 0,
+            biClrUsed: 0,
+            biClrImportant: 0,
+        };
+
+        let mut bits: *mut c_void = null_mut();
+        let bmp: HBITMAP = CreateDIBSection(mem_dc, &bi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+        if bmp.is_null() || bits.is_null() {
+            if !bmp.is_null() {
+                DeleteObject(bmp as _);
+            }
+            DeleteDC(mem_dc);
+            ReleaseDC(null_mut(), screen_dc);
+            return;
+        }
+
+        let old_bmp = SelectObject(mem_dc, bmp as _);
+
+        let rect = RECT {
+            left: 0,
+            top: 0,
+            right: w,
+            bottom: h,
+        };
         let bg_brush: HBRUSH = CreateSolidBrush(0x00221E1E); // #1E1E22
-        FillRect(hdc, &rect, bg_brush);
-        let pen = CreatePen(PS_SOLID as i32, 1, 0x00463F3F); // #3F3F46
-        let old_pen = SelectObject(hdc, pen as _);
-        let old_brush = SelectObject(hdc, bg_brush as _);
-        RoundRect(hdc, 0, 0, rect.right, rect.bottom, 14, 14);
-        SelectObject(hdc, old_pen);
-        SelectObject(hdc, old_brush);
-        DeleteObject(pen as _);
+        FillRect(mem_dc, &rect, bg_brush);
         DeleteObject(bg_brush as _);
 
-        SetBkMode(hdc, TRANSPARENT as i32);
+        SetBkMode(mem_dc, TRANSPARENT as i32);
 
-        APP.with(|cell| {
-            if let Ok(borrow) = cell.try_borrow() {
-                if let Some(state) = borrow.as_ref() {
-                    let mut x = 10;
-                    if state.settings.show_cpu {
-                        draw_metric(
-                            hdc,
-                            state.label_font,
-                            state.value_font,
-                            x,
-                            "CPU",
-                            &format!("{}%", state.cpu_pct),
-                            level_color(state.cpu_pct),
-                        );
-                        x += METRIC_WIDTH;
-                    }
-                    if state.settings.show_ram {
-                        draw_metric(
-                            hdc,
-                            state.label_font,
-                            state.value_font,
-                            x,
-                            "RAM",
-                            &format!("{}%", state.ram_pct),
-                            level_color(state.ram_pct),
-                        );
-                        x += METRIC_WIDTH;
-                    }
-                    if state.settings.show_gpu {
-                        let txt = if state.gpu_pct >= 0 {
-                            format!("{}%", state.gpu_pct)
-                        } else {
-                            "N/A".to_string()
-                        };
-                        let col = if state.gpu_pct >= 0 {
-                            level_color(state.gpu_pct)
-                        } else {
-                            0x00909090
-                        };
-                        draw_metric(hdc, state.label_font, state.value_font, x, "GPU", &txt, col);
-                    }
+        let mut x = 10;
+        if settings.show_cpu {
+            draw_metric(
+                mem_dc,
+                label_font,
+                value_font,
+                x,
+                "CPU",
+                &format!("{}%", cpu_pct),
+                level_color(cpu_pct),
+            );
+            x += METRIC_WIDTH;
+        }
+        if settings.show_ram {
+            draw_metric(
+                mem_dc,
+                label_font,
+                value_font,
+                x,
+                "RAM",
+                &format!("{}%", ram_pct),
+                level_color(ram_pct),
+            );
+            x += METRIC_WIDTH;
+        }
+        if settings.show_gpu {
+            let txt = if gpu_pct >= 0 {
+                format!("{}%", gpu_pct)
+            } else {
+                "N/A".to_string()
+            };
+            let col = if gpu_pct >= 0 {
+                level_color(gpu_pct)
+            } else {
+                0x00909090
+            };
+            draw_metric(mem_dc, label_font, value_font, x, "GPU", &txt, col);
+        }
+
+        GdiFlush();
+
+        let pixels = std::slice::from_raw_parts_mut(bits as *mut u32, (w * h) as usize);
+        let rad = 7.0_f32;
+        let hx = w as f32 * 0.5 - 0.5;
+        let hy = h as f32 * 0.5 - 0.5;
+        let cx = w as f32 * 0.5;
+        let cy = h as f32 * 0.5;
+
+        for py in 0..h {
+            let dy = (py as f32 + 0.5 - cy).abs() - (hy - rad);
+            let row_off = (py * w) as usize;
+            for px in 0..w {
+                let dx = (px as f32 + 0.5 - cx).abs() - (hx - rad);
+                let dist = dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) - rad;
+                let idx = row_off + px as usize;
+                if dist <= -1.25 {
+                    pixels[idx] |= 0xFF00_0000;
+                } else if dist >= 0.5 {
+                    pixels[idx] = 0;
+                } else {
+                    let p = pixels[idx];
+                    let src_r = ((p >> 16) & 0xFF) as f32;
+                    let src_g = ((p >> 8) & 0xFF) as f32;
+                    let src_b = (p & 0xFF) as f32;
+
+                    let border_t = (dist + 1.25).clamp(0.0, 1.0);
+                    let r = src_r + (63.0 - src_r) * border_t;
+                    let g = src_g + (63.0 - src_g) * border_t;
+                    let b = src_b + (70.0 - src_b) * border_t;
+
+                    let alpha = (0.5 - dist).clamp(0.0, 1.0);
+                    let a_u8 = (alpha * 255.0).round().clamp(0.0, 255.0) as u32;
+                    let r_u8 = (r * alpha).round().clamp(0.0, 255.0) as u32;
+                    let g_u8 = (g * alpha).round().clamp(0.0, 255.0) as u32;
+                    let b_u8 = (b * alpha).round().clamp(0.0, 255.0) as u32;
+                    pixels[idx] = (a_u8 << 24) | (r_u8 << 16) | (g_u8 << 8) | b_u8;
                 }
             }
-        });
+        }
 
-        EndPaint(hwnd, &ps);
+        let sz = SIZE { cx: w, cy: h };
+        let src = POINT { x: 0, y: 0 };
+        let bf = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            BlendFlags: 0,
+            SourceConstantAlpha: 255,
+            AlphaFormat: AC_SRC_ALPHA as u8,
+        };
+        UpdateLayeredWindow(
+            hwnd,
+            screen_dc,
+            null(),
+            &sz,
+            mem_dc,
+            &src,
+            0,
+            &bf,
+            ULW_ALPHA,
+        );
+
+        SelectObject(mem_dc, old_bmp);
+        DeleteObject(bmp as _);
+        DeleteDC(mem_dc);
+        ReleaseDC(null_mut(), screen_dc);
     }
 }
 
@@ -831,14 +880,25 @@ unsafe fn draw_metric(
     SelectObject(hdc, old_font);
 }
 
-fn show_context_menu(hwnd: HWND) {
+fn show_context_menu(bar_hwnd: HWND) {
     unsafe {
         let menu = CreatePopupMenu();
         let mon_menu = CreatePopupMenu();
+        let mut owner_hwnd = bar_hwnd;
 
         APP.with(|cell| {
-            let borrow = cell.borrow();
-            let Some(state) = borrow.as_ref() else { return };
+            let mut borrow = cell.borrow_mut();
+            let Some(state) = borrow.as_mut() else { return };
+
+            state.menu_monitor_index = state
+                .bars
+                .iter()
+                .find(|b| b.hwnd == bar_hwnd)
+                .map(|b| b.monitor_index)
+                .unwrap_or(0);
+            if !state.ctrl_hwnd.is_null() {
+                owner_hwnd = state.ctrl_hwnd;
+            }
 
             let f_cpu = MF_STRING | if state.settings.show_cpu { MF_CHECKED } else { MF_UNCHECKED };
             let f_ram = MF_STRING | if state.settings.show_ram { MF_CHECKED } else { MF_UNCHECKED };
@@ -904,22 +964,22 @@ fn show_context_menu(hwnd: HWND) {
 
         let mut pt: POINT = zeroed();
         GetCursorPos(&mut pt);
-        SetForegroundWindow(hwnd);
+        SetForegroundWindow(owner_hwnd);
         TrackPopupMenu(
             menu,
             TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RIGHTBUTTON,
             pt.x,
             pt.y,
             0,
-            hwnd,
+            owner_hwnd,
             null(),
         );
-        PostMessageW(hwnd, WM_NULL, 0, 0);
+        PostMessageW(owner_hwnd, WM_NULL, 0, 0);
         DestroyMenu(menu);
     }
 }
 
-fn handle_command(hwnd: HWND, cmd: usize) {
+fn handle_command(cmd: usize) {
     if cmd == CMD_EXIT {
         unsafe {
             PostQuitMessage(0);
@@ -934,6 +994,7 @@ fn handle_command(hwnd: HWND, cmd: usize) {
     APP.with(|cell| {
         let mut borrow = cell.borrow_mut();
         let Some(state) = borrow.as_mut() else { return };
+        let mon_idx = state.menu_monitor_index;
 
         match cmd {
             CMD_CPU => {
@@ -955,12 +1016,6 @@ fn handle_command(hwnd: HWND, cmd: usize) {
                 }
             }
             CMD_MOVE_LEFT => {
-                let mon_idx = state
-                    .bars
-                    .iter()
-                    .find(|b| b.hwnd == hwnd)
-                    .map(|b| b.monitor_index)
-                    .unwrap_or(0);
                 let (auto_dock, mut offset) = state.settings.get_pos(mon_idx);
                 if auto_dock {
                     if let Some(m) = state.monitors.iter().find(|m| m.index == mon_idx) {
@@ -970,12 +1025,6 @@ fn handle_command(hwnd: HWND, cmd: usize) {
                 state.settings.set_pos(mon_idx, false, offset + 20);
             }
             CMD_MOVE_RIGHT => {
-                let mon_idx = state
-                    .bars
-                    .iter()
-                    .find(|b| b.hwnd == hwnd)
-                    .map(|b| b.monitor_index)
-                    .unwrap_or(0);
                 let (auto_dock, mut offset) = state.settings.get_pos(mon_idx);
                 if auto_dock {
                     if let Some(m) = state.monitors.iter().find(|m| m.index == mon_idx) {
@@ -985,12 +1034,6 @@ fn handle_command(hwnd: HWND, cmd: usize) {
                 state.settings.set_pos(mon_idx, false, (offset - 20).max(8));
             }
             CMD_RESET_POS => {
-                let mon_idx = state
-                    .bars
-                    .iter()
-                    .find(|b| b.hwnd == hwnd)
-                    .map(|b| b.monitor_index)
-                    .unwrap_or(0);
                 let (_, offset) = state.settings.get_pos(mon_idx);
                 state.settings.set_pos(mon_idx, true, offset);
             }
@@ -1026,7 +1069,22 @@ unsafe extern "system" fn wnd_proc(
 ) -> LRESULT {
     match msg {
         WM_PAINT => {
-            paint_bar(hwnd);
+            let mut ps: PAINTSTRUCT = zeroed();
+            BeginPaint(hwnd, &mut ps);
+            EndPaint(hwnd, &mut ps);
+            0
+        }
+        WM_MOUSEACTIVATE => MA_NOACTIVATE as LRESULT,
+        WM_DISPLAYCHANGE => {
+            APP.with(|cell| {
+                if let Ok(mut borrow) = cell.try_borrow_mut() {
+                    if let Some(state) = borrow.as_mut() {
+                        if hwnd == state.ctrl_hwnd {
+                            sync_bars_and_layout(state);
+                        }
+                    }
+                }
+            });
             0
         }
         WM_TIMER => {
@@ -1084,7 +1142,24 @@ unsafe extern "system" fn wnd_proc(
                         let dx = pt.x - state.drag_start_x;
                         let new_offset = (state.drag_start_offset - dx).max(8);
                         state.settings.set_pos(mon_idx, false, new_offset);
-                        sync_bars_and_layout(state);
+                        if let Some(mon) = state.monitors.iter().find(|m| m.index == mon_idx) {
+                            let w = bar_width(&state.settings);
+                            let (client_x, client_y) = compute_client_pos(mon, &state.settings, w);
+                            if let Some(bar) = state.bars.iter_mut().find(|b| b.hwnd == hwnd) {
+                                SetWindowPos(
+                                    bar.hwnd,
+                                    HWND_TOP,
+                                    client_x,
+                                    client_y,
+                                    w,
+                                    BAR_HEIGHT,
+                                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                                );
+                                bar.last_x = client_x;
+                                bar.last_y = client_y;
+                                bar.last_w = w;
+                            }
+                        }
                     }
                 }
             });
@@ -1108,7 +1183,7 @@ unsafe extern "system" fn wnd_proc(
             0
         }
         WM_COMMAND => {
-            handle_command(hwnd, wparam & 0xFFFF);
+            handle_command(wparam & 0xFFFF);
             0
         }
         WM_ERASEBKGND => 1,
@@ -1127,7 +1202,32 @@ unsafe extern "system" fn wnd_proc(
             0
         }
         WM_DESTROY => 0,
-        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        _ => {
+            let mut handled = false;
+            APP.with(|cell| {
+                if let Ok(mut borrow) = cell.try_borrow_mut() {
+                    if let Some(state) = borrow.as_mut() {
+                        if state.taskbar_created_msg != 0
+                            && msg == state.taskbar_created_msg
+                            && hwnd == state.ctrl_hwnd
+                        {
+                            for b in state.bars.drain(..) {
+                                if IsWindow(b.hwnd) != 0 {
+                                    DestroyWindow(b.hwnd);
+                                }
+                            }
+                            sync_bars_and_layout(state);
+                            handled = true;
+                        }
+                    }
+                }
+            });
+            if handled {
+                0
+            } else {
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+        }
     }
 }
 
@@ -1197,9 +1297,11 @@ fn main() {
         let ram_pct = reader.read_ram_percent();
         let gpu_pct = reader.read_gpu_percent();
 
-        // Hidden controller window for timer & cleanup
+        let taskbar_created_msg = RegisterWindowMessageW(to_wide("TaskbarCreated").as_ptr());
+
+        // Hidden top-level controller window for timer, TaskbarCreated broadcast, context menu & cleanup
         let ctrl_hwnd = CreateWindowExW(
-            0,
+            WS_EX_TOOLWINDOW,
             cls_name.as_ptr(),
             null(),
             WS_POPUP,
@@ -1223,6 +1325,9 @@ fn main() {
                 gpu_pct,
                 bars: Vec::new(),
                 monitors: Vec::new(),
+                ctrl_hwnd,
+                taskbar_created_msg,
+                menu_monitor_index: 0,
                 label_font,
                 value_font,
                 dragging: false,
@@ -1234,42 +1339,18 @@ fn main() {
             *cell.borrow_mut() = Some(state);
         });
 
-        let hook_fg = SetWinEventHook(
-            EVENT_SYSTEM_FOREGROUND,
-            EVENT_SYSTEM_FOREGROUND,
-            null_mut(),
-            Some(win_event_proc),
-            0,
-            0,
-            WINEVENT_OUTOFCONTEXT,
-        );
-        let hook_menu = SetWinEventHook(
-            EVENT_SYSTEM_MENUPOPUPEND,
-            EVENT_SYSTEM_MENUPOPUPEND,
-            null_mut(),
-            Some(win_event_proc),
-            0,
-            0,
-            WINEVENT_OUTOFCONTEXT,
-        );
-
         let mut msg: MSG = zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
 
-        if !hook_fg.is_null() {
-            UnhookWinEvent(hook_fg);
-        }
-        if !hook_menu.is_null() {
-            UnhookWinEvent(hook_menu);
-        }
-
         APP.with(|cell| {
             if let Some(mut state) = cell.borrow_mut().take() {
                 for b in state.bars.drain(..) {
-                    DestroyWindow(b.hwnd);
+                    if IsWindow(b.hwnd) != 0 {
+                        DestroyWindow(b.hwnd);
+                    }
                 }
                 DeleteObject(state.label_font as _);
                 DeleteObject(state.value_font as _);
