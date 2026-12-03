@@ -8,8 +8,8 @@ use std::path::PathBuf;
 use std::ptr::{null, null_mut};
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_ALREADY_EXISTS, FILETIME, GetLastError, HWND, LPARAM, LRESULT, POINT, RECT,
-    SIZE, WPARAM,
+    CloseHandle, ERROR_ALREADY_EXISTS, FILETIME, GetLastError, HMODULE, HWND, LPARAM, LRESULT,
+    POINT, RECT, SIZE, WPARAM,
 };
 use windows_sys::Win32::Graphics::Gdi::{
     AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, BeginPaint,
@@ -20,7 +20,9 @@ use windows_sys::Win32::Graphics::Gdi::{
     HMONITOR, MONITORINFO, MONITOR_DEFAULTTONEAREST, MonitorFromWindow, OUT_DEFAULT_PRECIS,
     PAINTSTRUCT, ReleaseDC, ScreenToClient, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
 };
-use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetProcAddress, LoadLibraryW};
+use windows_sys::Win32::System::LibraryLoader::{
+    GetModuleFileNameW, GetModuleHandleW, GetProcAddress, LoadLibraryW,
+};
 use windows_sys::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_SZ, RegCloseKey, RegDeleteValueW,
     RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
@@ -344,9 +346,11 @@ struct AppState {
     gpu_pct: i32,
     bars: Vec<BarWindow>,
     monitors: Vec<MonitorTarget>,
+    h_inst: HMODULE,
     ctrl_hwnd: HWND,
     taskbar_created_msg: u32,
     menu_monitor_index: usize,
+    status_logged: bool,
     label_font: HFONT,
     value_font: HFONT,
     dragging: bool,
@@ -542,6 +546,15 @@ fn compute_client_pos(mon: &MonitorTarget, settings: &Settings, w: i32) -> (i32,
     }
 }
 
+fn write_status_log(lines: &[String]) {
+    if let Some(p) = Settings::path().and_then(|s| s.parent().map(|d| d.join("status.log"))) {
+        if let Some(parent) = p.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let _ = fs::write(p, lines.join("\r\n") + "\r\n");
+    }
+}
+
 fn sync_bars_and_layout(state: &mut AppState) {
     state.monitors = discover_monitors();
     let w = bar_width(&state.settings);
@@ -573,9 +586,13 @@ fn sync_bars_and_layout(state: &mut AppState) {
                     DestroyWindow(b.hwnd);
                 }
             }
+            state.status_logged = false;
             false
         }
     });
+
+    let mut log_lines: Vec<String> = Vec::new();
+    let mut should_log = !state.status_logged;
 
     // Create missing bars natively as WS_CHILD | WS_EX_LAYERED inside the taskbar
     let cls_name = to_wide("TraySysMonitorBarClass");
@@ -594,9 +611,18 @@ fn sync_bars_and_layout(state: &mut AppState) {
                         BAR_HEIGHT,
                         mon.taskbar_hwnd,
                         null_mut(),
-                        null_mut(),
+                        state.h_inst,
                         null(),
                     );
+                    let err = if hwnd.is_null() { GetLastError() } else { 0 };
+                    should_log = true;
+                    log_lines.push(format!(
+                        "create mon={} tb=0x{:X} hwnd=0x{:X} err={}",
+                        idx,
+                        mon.taskbar_hwnd as usize,
+                        hwnd as usize,
+                        err
+                    ));
                     if !hwnd.is_null() {
                         state.bars.push(BarWindow {
                             hwnd,
@@ -617,7 +643,7 @@ fn sync_bars_and_layout(state: &mut AppState) {
         if let Some(mon) = state.monitors.iter().find(|m| m.index == bar.monitor_index) {
             let (client_x, client_y) = compute_client_pos(mon, &state.settings, w);
 
-            render_layered_bar(
+            let (ulw_ok, ulw_err) = render_layered_bar(
                 bar.hwnd,
                 w,
                 BAR_HEIGHT,
@@ -632,8 +658,10 @@ fn sync_bars_and_layout(state: &mut AppState) {
             unsafe {
                 let covered = !GetWindow(bar.hwnd, GW_HWNDPREV).is_null();
                 let hidden = IsWindowVisible(bar.hwnd) == 0;
+                let mut swp_ok = 1;
+                let mut swp_err = 0;
                 if covered || hidden || bar.last_x != client_x || bar.last_y != client_y || bar.last_w != w {
-                    SetWindowPos(
+                    swp_ok = SetWindowPos(
                         bar.hwnd,
                         HWND_TOP,
                         client_x,
@@ -642,12 +670,43 @@ fn sync_bars_and_layout(state: &mut AppState) {
                         BAR_HEIGHT,
                         SWP_NOACTIVATE | SWP_SHOWWINDOW,
                     );
+                    if swp_ok == 0 {
+                        swp_err = GetLastError();
+                    }
                     bar.last_x = client_x;
                     bar.last_y = client_y;
                     bar.last_w = w;
                 }
+                if should_log || !ulw_ok || swp_ok == 0 {
+                    log_lines.push(format!(
+                        "sync mon={} hwnd=0x{:X} pos=({},{}) size={}x{} ulw_ok={} ulw_err={} swp_ok={} swp_err={} vis={}",
+                        bar.monitor_index,
+                        bar.hwnd as usize,
+                        client_x,
+                        client_y,
+                        w,
+                        BAR_HEIGHT,
+                        ulw_ok,
+                        ulw_err,
+                        swp_ok != 0,
+                        swp_err,
+                        IsWindowVisible(bar.hwnd) != 0
+                    ));
+                }
             }
         }
+    }
+
+    if should_log || !log_lines.is_empty() {
+        let mut header = vec![format!(
+            "monitors_found={} desired={:?} bars_count={}",
+            state.monitors.len(),
+            desired_indices,
+            state.bars.len()
+        )];
+        header.extend(log_lines);
+        write_status_log(&header);
+        state.status_logged = true;
     }
 }
 
@@ -673,19 +732,20 @@ fn render_layered_bar(
     gpu_pct: i32,
     label_font: HFONT,
     value_font: HFONT,
-) {
+) -> (bool, u32) {
     if w <= 0 || h <= 0 {
-        return;
+        return (false, 0);
     }
     unsafe {
         let screen_dc = GetDC(null_mut());
         if screen_dc.is_null() {
-            return;
+            return (false, GetLastError());
         }
         let mem_dc = CreateCompatibleDC(screen_dc);
         if mem_dc.is_null() {
+            let err = GetLastError();
             ReleaseDC(null_mut(), screen_dc);
-            return;
+            return (false, err);
         }
 
         let mut bi: BITMAPINFO = zeroed();
@@ -706,12 +766,13 @@ fn render_layered_bar(
         let mut bits: *mut c_void = null_mut();
         let bmp: HBITMAP = CreateDIBSection(mem_dc, &bi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
         if bmp.is_null() || bits.is_null() {
+            let err = GetLastError();
             if !bmp.is_null() {
                 DeleteObject(bmp as _);
             }
             DeleteDC(mem_dc);
             ReleaseDC(null_mut(), screen_dc);
-            return;
+            return (false, err);
         }
 
         let old_bmp = SelectObject(mem_dc, bmp as _);
@@ -816,7 +877,7 @@ fn render_layered_bar(
             SourceConstantAlpha: 255,
             AlphaFormat: AC_SRC_ALPHA as u8,
         };
-        UpdateLayeredWindow(
+        let ok = UpdateLayeredWindow(
             hwnd,
             screen_dc,
             null(),
@@ -827,11 +888,13 @@ fn render_layered_bar(
             &bf,
             ULW_ALPHA,
         );
+        let err = if ok == 0 { GetLastError() } else { 0 };
 
         SelectObject(mem_dc, old_bmp);
         DeleteObject(bmp as _);
         DeleteDC(mem_dc);
         ReleaseDC(null_mut(), screen_dc);
+        (ok != 0, err)
     }
 }
 
@@ -1242,13 +1305,14 @@ fn main() {
             return;
         }
 
+        let h_inst = GetModuleHandleW(null());
         let cls_name = to_wide("TraySysMonitorBarClass");
         let wc = WNDCLASSW {
             style: 0,
             lpfnWndProc: Some(wnd_proc),
             cbClsExtra: 0,
             cbWndExtra: 0,
-            hInstance: null_mut(),
+            hInstance: h_inst,
             hIcon: null_mut(),
             hCursor: LoadCursorW(null_mut(), IDC_SIZEALL),
             hbrBackground: null_mut(),
@@ -1311,7 +1375,7 @@ fn main() {
             0,
             null_mut(),
             null_mut(),
-            null_mut(),
+            h_inst,
             null(),
         );
         SetTimer(ctrl_hwnd, TIMER_ID, TIMER_MS, None);
@@ -1325,9 +1389,11 @@ fn main() {
                 gpu_pct,
                 bars: Vec::new(),
                 monitors: Vec::new(),
+                h_inst,
                 ctrl_hwnd,
                 taskbar_created_msg,
                 menu_monitor_index: 0,
+                status_logged: false,
                 label_font,
                 value_font,
                 dragging: false,
