@@ -12,11 +12,11 @@ use windows_sys::Win32::Foundation::{
     POINT, RECT, SIZE, WPARAM,
 };
 use windows_sys::Win32::Graphics::Gdi::{
-    AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, BeginPaint,
-    CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateCompatibleDC, CreateDIBSection, CreateFontW,
-    CreateSolidBrush, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DT_LEFT, DT_SINGLELINE,
-    DT_VCENTER, DeleteDC, DeleteObject, DrawTextW, EndPaint, EnumDisplayMonitors, FF_DONTCARE,
-    FW_BOLD, FW_NORMAL, FillRect, GdiFlush, GetDC, GetMonitorInfoW, HBITMAP, HBRUSH, HDC, HFONT,
+    AC_SRC_ALPHA, AC_SRC_OVER, ANTIALIASED_QUALITY, BI_RGB, BITMAPINFO, BITMAPINFOHEADER,
+    BLENDFUNCTION, BeginPaint, CLIP_DEFAULT_PRECIS, CreateCompatibleDC, CreateDIBSection,
+    CreateFontW, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DT_LEFT, DT_RIGHT,
+    DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject, DrawTextW, EndPaint, EnumDisplayMonitors,
+    FF_DONTCARE, FW_NORMAL, FW_SEMIBOLD, GdiFlush, GetDC, GetMonitorInfoW, HBITMAP, HDC, HFONT,
     HMONITOR, MONITORINFO, MONITOR_DEFAULTTONEAREST, MonitorFromWindow, OUT_DEFAULT_PRECIS,
     PAINTSTRUCT, ReleaseDC, ScreenToClient, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
 };
@@ -29,22 +29,29 @@ use windows_sys::Win32::System::Registry::{
 };
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows_sys::Win32::System::Threading::{CreateMutexW, GetSystemTimes};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
     DispatchMessageW, FindWindowExW, FindWindowW, GW_HWNDPREV, GWL_EXSTYLE, GetClientRect,
-    GetCursorPos, GetMessageW, GetWindow, GetWindowLongW, GetWindowRect, HWND_TOP, IDC_SIZEALL,
+    GetCursorPos, GetMessageW, GetWindow, GetWindowLongW, GetWindowRect, HWND_TOP, IDC_ARROW,
     IsWindow, IsWindowVisible, LoadCursorW, MA_NOACTIVATE, MF_CHECKED, MF_POPUP, MF_SEPARATOR,
     MF_STRING, MF_UNCHECKED, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
     RegisterWindowMessageW, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetForegroundWindow, SetTimer,
     SetWindowPos, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, TrackPopupMenu,
     TranslateMessage, ULW_ALPHA, UpdateLayeredWindow, WM_CAPTURECHANGED, WM_COMMAND, WM_DESTROY,
-    WM_DISPLAYCHANGE, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
-    WM_NULL, WM_PAINT, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_CHILD, WS_CLIPSIBLINGS,
-    WS_EX_LAYERED, WS_EX_LAYOUTRTL, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+    WM_DISPLAYCHANGE, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE,
+    WM_MOUSELEAVE, WM_MOUSEMOVE, WM_NULL, WM_PAINT, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER,
+    WNDCLASSW, WS_CHILD, WS_CLIPSIBLINGS, WS_EX_LAYERED, WS_EX_LAYOUTRTL, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
-const BAR_HEIGHT: i32 = 30;
-const METRIC_WIDTH: i32 = 74;
+const COL_WIDTH: i32 = 66;
+const PAD_X: i32 = 8;
+const COL_GAP: i32 = 10;
+const ROW_HEIGHT: i32 = 16;
+const DEFAULT_BAR_HEIGHT: i32 = 48;
 const TIMER_ID: usize = 1;
 const TIMER_MS: u32 = 1000;
 
@@ -336,6 +343,8 @@ struct BarWindow {
     last_x: i32,
     last_y: i32,
     last_w: i32,
+    last_h: i32,
+    hovered: bool,
 }
 
 struct AppState {
@@ -351,6 +360,7 @@ struct AppState {
     taskbar_created_msg: u32,
     menu_monitor_index: usize,
     status_logged: bool,
+    light_taskbar: bool,
     label_font: HFONT,
     value_font: HFONT,
     dragging: bool,
@@ -371,6 +381,29 @@ fn ft_to_u64(ft: FILETIME) -> u64 {
     ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64)
 }
 
+fn is_light_taskbar() -> bool {
+    unsafe {
+        let subkey = to_wide(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
+        let name = to_wide("SystemUsesLightTheme");
+        let mut hkey: HKEY = null_mut();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_READ, &mut hkey) != 0 {
+            return false;
+        }
+        let mut val: u32 = 0;
+        let mut sz: u32 = size_of::<u32>() as u32;
+        let res = RegQueryValueExW(
+            hkey,
+            name.as_ptr(),
+            null(),
+            null_mut(),
+            &mut val as *mut u32 as *mut u8,
+            &mut sz,
+        );
+        RegCloseKey(hkey);
+        res == 0 && val == 1
+    }
+}
+
 fn bar_width(s: &Settings) -> i32 {
     let mut count = 0;
     if s.show_cpu {
@@ -385,7 +418,8 @@ fn bar_width(s: &Settings) -> i32 {
     if count < 1 {
         count = 1;
     }
-    14 + count * METRIC_WIDTH
+    let cols = if count <= 2 { 1 } else { 2 };
+    PAD_X * 2 + cols * COL_WIDTH + (cols - 1) * COL_GAP
 }
 
 unsafe extern "system" fn enum_mon_proc(
@@ -519,7 +553,7 @@ fn toggle_startup() {
     }
 }
 
-fn compute_client_pos(mon: &MonitorTarget, settings: &Settings, w: i32) -> (i32, i32) {
+fn compute_client_pos(mon: &MonitorTarget, settings: &Settings, w: i32) -> (i32, i32, i32) {
     let (auto_dock, saved_offset) = settings.get_pos(mon.index);
     let offset = if auto_dock {
         default_offset_for_taskbar(mon)
@@ -534,15 +568,14 @@ fn compute_client_pos(mon: &MonitorTarget, settings: &Settings, w: i32) -> (i32,
     unsafe {
         let mut tb_client: RECT = zeroed();
         GetClientRect(mon.taskbar_hwnd, &mut tb_client);
-        let tb_h = (tb_client.bottom - tb_client.top).max(BAR_HEIGHT);
-        let client_y = (tb_h - BAR_HEIGHT) / 2;
+        let tb_h = (tb_client.bottom - tb_client.top).clamp(32, 80);
         let is_rtl = (GetWindowLongW(mon.taskbar_hwnd, GWL_EXSTYLE) & WS_EX_LAYOUTRTL as i32) != 0;
         let mut pt = POINT {
             x: if is_rtl { x_screen + w } else { x_screen },
             y: mon.tb_rect.top,
         };
         ScreenToClient(mon.taskbar_hwnd, &mut pt);
-        (pt.x, client_y)
+        (pt.x, 0, tb_h)
     }
 }
 
@@ -608,7 +641,7 @@ fn sync_bars_and_layout(state: &mut AppState) {
                         0,
                         0,
                         w,
-                        BAR_HEIGHT,
+                        DEFAULT_BAR_HEIGHT,
                         mon.taskbar_hwnd,
                         null_mut(),
                         state.h_inst,
@@ -631,6 +664,8 @@ fn sync_bars_and_layout(state: &mut AppState) {
                             last_x: i32::MIN,
                             last_y: i32::MIN,
                             last_w: 0,
+                            last_h: 0,
+                            hovered: false,
                         });
                     }
                 }
@@ -641,12 +676,14 @@ fn sync_bars_and_layout(state: &mut AppState) {
     // Render layered surface and maintain top sibling Z-order inside each parent taskbar
     for bar in &mut state.bars {
         if let Some(mon) = state.monitors.iter().find(|m| m.index == bar.monitor_index) {
-            let (client_x, client_y) = compute_client_pos(mon, &state.settings, w);
+            let (client_x, client_y, tb_h) = compute_client_pos(mon, &state.settings, w);
 
             let (ulw_ok, ulw_err) = render_layered_bar(
                 bar.hwnd,
                 w,
-                BAR_HEIGHT,
+                tb_h,
+                bar.hovered,
+                state.light_taskbar,
                 &state.settings,
                 state.cpu_pct,
                 state.ram_pct,
@@ -660,14 +697,20 @@ fn sync_bars_and_layout(state: &mut AppState) {
                 let hidden = IsWindowVisible(bar.hwnd) == 0;
                 let mut swp_ok = 1;
                 let mut swp_err = 0;
-                if covered || hidden || bar.last_x != client_x || bar.last_y != client_y || bar.last_w != w {
+                if covered
+                    || hidden
+                    || bar.last_x != client_x
+                    || bar.last_y != client_y
+                    || bar.last_w != w
+                    || bar.last_h != tb_h
+                {
                     swp_ok = SetWindowPos(
                         bar.hwnd,
                         HWND_TOP,
                         client_x,
                         client_y,
                         w,
-                        BAR_HEIGHT,
+                        tb_h,
                         SWP_NOACTIVATE | SWP_SHOWWINDOW,
                     );
                     if swp_ok == 0 {
@@ -676,6 +719,7 @@ fn sync_bars_and_layout(state: &mut AppState) {
                     bar.last_x = client_x;
                     bar.last_y = client_y;
                     bar.last_w = w;
+                    bar.last_h = tb_h;
                 }
                 if should_log || !ulw_ok || swp_ok == 0 {
                     log_lines.push(format!(
@@ -685,7 +729,7 @@ fn sync_bars_and_layout(state: &mut AppState) {
                         client_x,
                         client_y,
                         w,
-                        BAR_HEIGHT,
+                        tb_h,
                         ulw_ok,
                         ulw_err,
                         swp_ok != 0,
@@ -710,14 +754,91 @@ fn sync_bars_and_layout(state: &mut AppState) {
     }
 }
 
-fn level_color(pct: i32) -> u32 {
-    // COLORREF is 0x00BBGGRR
-    if pct >= 85 {
-        0x007171F8 // red (#F87171)
-    } else if pct >= 60 {
-        0x0015CCFA // yellow (#FACC15)
+#[inline]
+fn blend_pixel(dst: &mut u32, r: u32, g: u32, b: u32, a: u32) {
+    if a == 0 {
+        return;
+    }
+    let sr = (r * a + 127) / 255;
+    let sg = (g * a + 127) / 255;
+    let sb = (b * a + 127) / 255;
+    let d = *dst;
+    let da = (d >> 24) & 0xFF;
+    let dr = (d >> 16) & 0xFF;
+    let dg = (d >> 8) & 0xFF;
+    let db = d & 0xFF;
+    let inv = 255 - a;
+    let oa = (a + (da * inv + 127) / 255).min(255);
+    let or = (sr + (dr * inv + 127) / 255).min(255);
+    let og = (sg + (dg * inv + 127) / 255).min(255);
+    let ob = (sb + (db * inv + 127) / 255).min(255);
+    *dst = (oa << 24) | (or << 16) | (og << 8) | ob;
+}
+
+fn value_rgb(pct: i32, light: bool) -> (u32, u32, u32) {
+    if pct < 0 {
+        return (144, 144, 150);
+    }
+    if pct >= 90 {
+        if light {
+            (205, 45, 45)
+        } else {
+            (248, 113, 113)
+        }
+    } else if pct >= 75 {
+        if light {
+            (180, 110, 0)
+        } else {
+            (250, 204, 21)
+        }
+    } else if light {
+        (24, 24, 27)
     } else {
-        0x0080DE4A // green (#4ADE80)
+        (245, 245, 245)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn draw_text_to_canvas(
+    mem_dc: HDC,
+    mask: &mut [u32],
+    w: i32,
+    h: i32,
+    canvas: &mut [u32],
+    font: HFONT,
+    mut rect: RECT,
+    text: &str,
+    align_flags: u32,
+    rgb: (u32, u32, u32),
+) {
+    mask.fill(0);
+    let old_font = SelectObject(mem_dc, font as _);
+    SetBkMode(mem_dc, TRANSPARENT as i32);
+    SetTextColor(mem_dc, 0x00FFFFFF);
+    let mut w_txt = to_wide(text);
+    DrawTextW(
+        mem_dc,
+        w_txt.as_mut_ptr(),
+        (w_txt.len() - 1) as i32,
+        &mut rect,
+        align_flags | DT_VCENTER | DT_SINGLELINE,
+    );
+    SelectObject(mem_dc, old_font);
+    GdiFlush();
+
+    let y0 = rect.top.max(0);
+    let y1 = rect.bottom.min(h);
+    let x0 = rect.left.max(0);
+    let x1 = rect.right.min(w);
+    for py in y0..y1 {
+        let row = (py * w) as usize;
+        for px in x0..x1 {
+            let idx = row + px as usize;
+            let cov = mask[idx] & 0xFF;
+            if cov > 0 {
+                blend_pixel(&mut canvas[idx], rgb.0, rgb.1, rgb.2, cov);
+            }
+        }
     }
 }
 
@@ -726,6 +847,8 @@ fn render_layered_bar(
     hwnd: HWND,
     w: i32,
     h: i32,
+    hovered: bool,
+    light_taskbar: bool,
     settings: &Settings,
     cpu_pct: i32,
     ram_pct: i32,
@@ -776,43 +899,44 @@ fn render_layered_bar(
         }
 
         let old_bmp = SelectObject(mem_dc, bmp as _);
+        let pixel_count = (w * h) as usize;
+        let mut canvas = vec![0x0100_0000_u32; pixel_count];
 
-        let rect = RECT {
-            left: 0,
-            top: 0,
-            right: w,
-            bottom: h,
-        };
-        let bg_brush: HBRUSH = CreateSolidBrush(0x00221E1E); // #1E1E22
-        FillRect(mem_dc, &rect, bg_brush);
-        DeleteObject(bg_brush as _);
+        if hovered {
+            let inset_x = 1.0_f32;
+            let inset_y = 4.0_f32;
+            let rad = 5.0_f32;
+            let cx = w as f32 * 0.5;
+            let cy = h as f32 * 0.5;
+            let hx = cx - inset_x - 0.5;
+            let hy = cy - inset_y - 0.5;
+            let (hr, hg, hb, max_a) = if light_taskbar {
+                (0_u32, 0_u32, 0_u32, 18.0_f32)
+            } else {
+                (255_u32, 255_u32, 255_u32, 24.0_f32)
+            };
 
-        SetBkMode(mem_dc, TRANSPARENT as i32);
+            for py in 0..h {
+                let dy = (py as f32 + 0.5 - cy).abs() - (hy - rad);
+                let row = (py * w) as usize;
+                for px in 0..w {
+                    let dx = (px as f32 + 0.5 - cx).abs() - (hx - rad);
+                    let dist = dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) - rad;
+                    if dist < 0.5 {
+                        let cov = (0.5 - dist).clamp(0.0, 1.0);
+                        let a = (max_a * cov).round() as u32;
+                        blend_pixel(&mut canvas[row + px as usize], hr, hg, hb, a);
+                    }
+                }
+            }
+        }
 
-        let mut x = 10;
+        let mut metrics: Vec<(&str, String, (u32, u32, u32))> = Vec::with_capacity(3);
         if settings.show_cpu {
-            draw_metric(
-                mem_dc,
-                label_font,
-                value_font,
-                x,
-                "CPU",
-                &format!("{}%", cpu_pct),
-                level_color(cpu_pct),
-            );
-            x += METRIC_WIDTH;
+            metrics.push(("CPU", format!("{}%", cpu_pct), value_rgb(cpu_pct, light_taskbar)));
         }
         if settings.show_ram {
-            draw_metric(
-                mem_dc,
-                label_font,
-                value_font,
-                x,
-                "RAM",
-                &format!("{}%", ram_pct),
-                level_color(ram_pct),
-            );
-            x += METRIC_WIDTH;
+            metrics.push(("RAM", format!("{}%", ram_pct), value_rgb(ram_pct, light_taskbar)));
         }
         if settings.show_gpu {
             let txt = if gpu_pct >= 0 {
@@ -820,54 +944,68 @@ fn render_layered_bar(
             } else {
                 "N/A".to_string()
             };
-            let col = if gpu_pct >= 0 {
-                level_color(gpu_pct)
-            } else {
-                0x00909090
+            metrics.push(("GPU", txt, value_rgb(gpu_pct, light_taskbar)));
+        }
+
+        let lbl_rgb = if light_taskbar {
+            (95_u32, 95_u32, 102_u32)
+        } else {
+            (168_u32, 168_u32, 176_u32)
+        };
+        let mask = std::slice::from_raw_parts_mut(bits as *mut u32, pixel_count);
+        let stacked_top = (h - ROW_HEIGHT * 2) / 2;
+        let single_top = (h - ROW_HEIGHT) / 2;
+
+        for (i, (label, val, vrgb)) in metrics.iter().enumerate() {
+            let (col_x, row_y) = match (metrics.len(), i) {
+                (1, _) => (PAD_X, single_top),
+                (2, 0) => (PAD_X, stacked_top),
+                (2, _) => (PAD_X, stacked_top + ROW_HEIGHT),
+                (_, 0) => (PAD_X, stacked_top),
+                (_, 1) => (PAD_X, stacked_top + ROW_HEIGHT),
+                _ => (PAD_X + COL_WIDTH + COL_GAP, single_top),
             };
-            draw_metric(mem_dc, label_font, value_font, x, "GPU", &txt, col);
+
+            let r_lbl = RECT {
+                left: col_x,
+                top: row_y,
+                right: col_x + 28,
+                bottom: row_y + ROW_HEIGHT,
+            };
+            draw_text_to_canvas(
+                mem_dc,
+                mask,
+                w,
+                h,
+                &mut canvas,
+                label_font,
+                r_lbl,
+                label,
+                DT_LEFT,
+                lbl_rgb,
+            );
+
+            let r_val = RECT {
+                left: col_x + 28,
+                top: row_y,
+                right: col_x + COL_WIDTH,
+                bottom: row_y + ROW_HEIGHT,
+            };
+            draw_text_to_canvas(
+                mem_dc,
+                mask,
+                w,
+                h,
+                &mut canvas,
+                value_font,
+                r_val,
+                val,
+                DT_RIGHT,
+                *vrgb,
+            );
         }
 
-        GdiFlush();
-
-        let pixels = std::slice::from_raw_parts_mut(bits as *mut u32, (w * h) as usize);
-        let rad = 7.0_f32;
-        let hx = w as f32 * 0.5 - 0.5;
-        let hy = h as f32 * 0.5 - 0.5;
-        let cx = w as f32 * 0.5;
-        let cy = h as f32 * 0.5;
-
-        for py in 0..h {
-            let dy = (py as f32 + 0.5 - cy).abs() - (hy - rad);
-            let row_off = (py * w) as usize;
-            for px in 0..w {
-                let dx = (px as f32 + 0.5 - cx).abs() - (hx - rad);
-                let dist = dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) - rad;
-                let idx = row_off + px as usize;
-                if dist <= -1.25 {
-                    pixels[idx] |= 0xFF00_0000;
-                } else if dist >= 0.5 {
-                    pixels[idx] = 0;
-                } else {
-                    let p = pixels[idx];
-                    let src_r = ((p >> 16) & 0xFF) as f32;
-                    let src_g = ((p >> 8) & 0xFF) as f32;
-                    let src_b = (p & 0xFF) as f32;
-
-                    let border_t = (dist + 1.25).clamp(0.0, 1.0);
-                    let r = src_r + (63.0 - src_r) * border_t;
-                    let g = src_g + (63.0 - src_g) * border_t;
-                    let b = src_b + (70.0 - src_b) * border_t;
-
-                    let alpha = (0.5 - dist).clamp(0.0, 1.0);
-                    let a_u8 = (alpha * 255.0).round().clamp(0.0, 255.0) as u32;
-                    let r_u8 = (r * alpha).round().clamp(0.0, 255.0) as u32;
-                    let g_u8 = (g * alpha).round().clamp(0.0, 255.0) as u32;
-                    let b_u8 = (b * alpha).round().clamp(0.0, 255.0) as u32;
-                    pixels[idx] = (a_u8 << 24) | (r_u8 << 16) | (g_u8 << 8) | b_u8;
-                }
-            }
-        }
+        mask.copy_from_slice(&canvas);
 
         let sz = SIZE { cx: w, cy: h };
         let src = POINT { x: 0, y: 0 };
@@ -896,51 +1034,6 @@ fn render_layered_bar(
         ReleaseDC(null_mut(), screen_dc);
         (ok != 0, err)
     }
-}
-
-unsafe fn draw_metric(
-    hdc: HDC,
-    lbl_font: HFONT,
-    val_font: HFONT,
-    x: i32,
-    label: &str,
-    val: &str,
-    val_color: u32,
-) {
-    let old_font = SelectObject(hdc, lbl_font as _);
-    SetTextColor(hdc, 0x00AAA1A1); // #A1A1AA
-    let mut r_lbl = RECT {
-        left: x,
-        top: 0,
-        right: x + 30,
-        bottom: BAR_HEIGHT,
-    };
-    let mut w_lbl = to_wide(label);
-    DrawTextW(
-        hdc,
-        w_lbl.as_mut_ptr(),
-        (w_lbl.len() - 1) as i32,
-        &mut r_lbl,
-        DT_LEFT | DT_VCENTER | DT_SINGLELINE,
-    );
-
-    SelectObject(hdc, val_font as _);
-    SetTextColor(hdc, val_color);
-    let mut r_val = RECT {
-        left: x + 29,
-        top: 0,
-        right: x + METRIC_WIDTH,
-        bottom: BAR_HEIGHT,
-    };
-    let mut w_val = to_wide(val);
-    DrawTextW(
-        hdc,
-        w_val.as_mut_ptr(),
-        (w_val.len() - 1) as i32,
-        &mut r_val,
-        DT_LEFT | DT_VCENTER | DT_SINGLELINE,
-    );
-    SelectObject(hdc, old_font);
 }
 
 fn show_context_menu(bar_hwnd: HWND) {
@@ -1150,6 +1243,19 @@ unsafe extern "system" fn wnd_proc(
             });
             0
         }
+        WM_SETTINGCHANGE => {
+            APP.with(|cell| {
+                if let Ok(mut borrow) = cell.try_borrow_mut() {
+                    if let Some(state) = borrow.as_mut() {
+                        if hwnd == state.ctrl_hwnd {
+                            state.light_taskbar = is_light_taskbar();
+                            sync_bars_and_layout(state);
+                        }
+                    }
+                }
+            });
+            0
+        }
         WM_TIMER => {
             if wparam == TIMER_ID {
                 APP.with(|cell| {
@@ -1187,12 +1293,19 @@ unsafe extern "system" fn wnd_proc(
                     state.drag_start_offset = offset;
                 }
             });
-            windows_sys::Win32::UI::Input::KeyboardAndMouse::SetCapture(hwnd);
+            SetCapture(hwnd);
             0
         }
         WM_MOUSEMOVE => {
             let mut pt: POINT = zeroed();
             GetCursorPos(&mut pt);
+            let mut tme = TRACKMOUSEEVENT {
+                cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
+                hwndTrack: hwnd,
+                dwHoverTime: 0,
+            };
+            TrackMouseEvent(&mut tme);
             APP.with(|cell| {
                 if let Some(state) = cell.borrow_mut().as_mut() {
                     if state.dragging && state.drag_hwnd == hwnd {
@@ -1207,7 +1320,8 @@ unsafe extern "system" fn wnd_proc(
                         state.settings.set_pos(mon_idx, false, new_offset);
                         if let Some(mon) = state.monitors.iter().find(|m| m.index == mon_idx) {
                             let w = bar_width(&state.settings);
-                            let (client_x, client_y) = compute_client_pos(mon, &state.settings, w);
+                            let (client_x, client_y, tb_h) =
+                                compute_client_pos(mon, &state.settings, w);
                             if let Some(bar) = state.bars.iter_mut().find(|b| b.hwnd == hwnd) {
                                 SetWindowPos(
                                     bar.hwnd,
@@ -1215,12 +1329,85 @@ unsafe extern "system" fn wnd_proc(
                                     client_x,
                                     client_y,
                                     w,
-                                    BAR_HEIGHT,
+                                    tb_h,
                                     SWP_NOACTIVATE | SWP_SHOWWINDOW,
                                 );
                                 bar.last_x = client_x;
                                 bar.last_y = client_y;
                                 bar.last_w = w;
+                                bar.last_h = tb_h;
+                            }
+                        }
+                    } else {
+                        let settings = &state.settings;
+                        let cpu_pct = state.cpu_pct;
+                        let ram_pct = state.ram_pct;
+                        let gpu_pct = state.gpu_pct;
+                        let light_taskbar = state.light_taskbar;
+                        let label_font = state.label_font;
+                        let value_font = state.value_font;
+                        if let Some(bar) = state.bars.iter_mut().find(|b| b.hwnd == hwnd) {
+                            if !bar.hovered {
+                                bar.hovered = true;
+                                let w = bar_width(settings);
+                                let h = if bar.last_h > 0 {
+                                    bar.last_h
+                                } else {
+                                    DEFAULT_BAR_HEIGHT
+                                };
+                                render_layered_bar(
+                                    bar.hwnd,
+                                    w,
+                                    h,
+                                    true,
+                                    light_taskbar,
+                                    settings,
+                                    cpu_pct,
+                                    ram_pct,
+                                    gpu_pct,
+                                    label_font,
+                                    value_font,
+                                );
+                            }
+                        }
+                    }
+                }
+            });
+            0
+        }
+        WM_MOUSELEAVE => {
+            APP.with(|cell| {
+                if let Ok(mut borrow) = cell.try_borrow_mut() {
+                    if let Some(state) = borrow.as_mut() {
+                        let settings = &state.settings;
+                        let cpu_pct = state.cpu_pct;
+                        let ram_pct = state.ram_pct;
+                        let gpu_pct = state.gpu_pct;
+                        let light_taskbar = state.light_taskbar;
+                        let label_font = state.label_font;
+                        let value_font = state.value_font;
+                        if let Some(bar) = state.bars.iter_mut().find(|b| b.hwnd == hwnd) {
+                            if bar.hovered {
+                                bar.hovered = false;
+                                let w = bar_width(settings);
+                                let h = if bar.last_h > 0 {
+                                    bar.last_h
+                                } else {
+                                    DEFAULT_BAR_HEIGHT
+                                };
+                                render_layered_bar(
+                                    bar.hwnd,
+                                    w,
+                                    h,
+                                    false,
+                                    light_taskbar,
+                                    settings,
+                                    cpu_pct,
+                                    ram_pct,
+                                    gpu_pct,
+                                    label_font,
+                                    value_font,
+                                );
                             }
                         }
                     }
@@ -1238,7 +1425,7 @@ unsafe extern "system" fn wnd_proc(
                     }
                 }
             });
-            windows_sys::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
+            ReleaseCapture();
             0
         }
         WM_RBUTTONUP => {
@@ -1314,7 +1501,7 @@ fn main() {
             cbWndExtra: 0,
             hInstance: h_inst,
             hIcon: null_mut(),
-            hCursor: LoadCursorW(null_mut(), IDC_SIZEALL),
+            hCursor: LoadCursorW(null_mut(), IDC_ARROW),
             hbrBackground: null_mut(),
             lpszMenuName: null(),
             lpszClassName: cls_name.as_ptr(),
@@ -1323,7 +1510,7 @@ fn main() {
 
         let font_face = to_wide("Segoe UI");
         let label_font = CreateFontW(
-            -12,
+            -11,
             0,
             0,
             0,
@@ -1334,28 +1521,29 @@ fn main() {
             DEFAULT_CHARSET as u32,
             OUT_DEFAULT_PRECIS as u32,
             CLIP_DEFAULT_PRECIS as u32,
-            CLEARTYPE_QUALITY as u32,
+            ANTIALIASED_QUALITY as u32,
             (DEFAULT_PITCH | FF_DONTCARE) as u32,
             font_face.as_ptr(),
         );
         let value_font = CreateFontW(
-            -12,
+            -11,
             0,
             0,
             0,
-            FW_BOLD as i32,
+            FW_SEMIBOLD as i32,
             0,
             0,
             0,
             DEFAULT_CHARSET as u32,
             OUT_DEFAULT_PRECIS as u32,
             CLIP_DEFAULT_PRECIS as u32,
-            CLEARTYPE_QUALITY as u32,
+            ANTIALIASED_QUALITY as u32,
             (DEFAULT_PITCH | FF_DONTCARE) as u32,
             font_face.as_ptr(),
         );
 
         let settings = Settings::load();
+        let light_taskbar = is_light_taskbar();
         let mut reader = HardwareReader::new();
         let cpu_pct = reader.read_cpu_percent();
         let ram_pct = reader.read_ram_percent();
@@ -1394,6 +1582,7 @@ fn main() {
                 taskbar_created_msg,
                 menu_monitor_index: 0,
                 status_logged: false,
+                light_taskbar,
                 label_font,
                 value_font,
                 dragging: false,
